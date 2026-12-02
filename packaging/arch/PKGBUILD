@@ -70,7 +70,13 @@ options=('!lto' '!debug')
 # makepkg checksums it. Pin matches initialize_files.py's COMPONENTS table.
 _mpg123ver=1.32.10
 
-source=("matrix_player::git+https://github.com/minervarr/Matrix_Player.git#branch=main"
+# MATRIX_LOCAL_SRC (set by scripts/linux/build.sh --packages after it has
+# verified everything is committed and pushed) swaps the GitHub clone for a
+# clone of the local checkout: same commits, no download.
+_repo="git+https://github.com/minervarr/Matrix_Player.git"
+[[ -n "${MATRIX_LOCAL_SRC:-}" ]] && _repo="git+file://${MATRIX_LOCAL_SRC}"
+
+source=("matrix_player::${_repo}#branch=main"
         "https://www.mpg123.de/download/mpg123-${_mpg123ver}.tar.bz2"
         'matrix-player.desktop'
         'matrix-player.svg')
@@ -116,6 +122,20 @@ pkgver() {
     printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
+# Init submodules of the repo in $PWD from $1 (the matching local worktree),
+# recursing. Needs no network.
+_local_submodules() {
+    local src="$1" name key path
+    [[ -f .gitmodules ]] || return 0
+    git submodule init
+    while read -r key path; do
+        name="${key#submodule.}"; name="${name%.path}"
+        git config "submodule.${name}.url" "${src}/${path}"
+        git -c protocol.file.allow=always submodule update "${path}"
+        ( cd "${path}" && _local_submodules "${src}/${path}" )
+    done < <(git config -f .gitmodules --get-regexp '^submodule\..*\.path$')
+}
+
 prepare() {
     cd "${srcdir}/matrix_player"
 
@@ -124,7 +144,13 @@ prepare() {
     # by hand; it does mean prepare() touches the network, a deliberate
     # deviation from Arch policy. Running once for all four variants is the main
     # reason this is a split package rather than four separate makepkg runs.
-    git submodule update --init --recursive
+    if [[ -n "${MATRIX_LOCAL_SRC:-}" ]]; then
+        # Clone every (nested) submodule from the local checkout instead of
+        # the URL in .gitmodules. Its commits were verified pushed already.
+        _local_submodules "${MATRIX_LOCAL_SRC}"
+    else
+        git submodule update --init --recursive
+    fi
 
     # ae_mpg123.cmake reads third_party/mpg123/src/{libmpg123,compat,common,
     # include} and src/version.h. The release tarball has exactly that layout

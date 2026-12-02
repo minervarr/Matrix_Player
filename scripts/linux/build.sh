@@ -185,6 +185,28 @@ if [[ "$PACKAGES" -eq 1 ]]; then
         mkdir -p "$SRCDEST" "$BUILDDIR"
     fi
 
+    # Build from THIS checkout instead of re-downloading it from GitHub, but
+    # only once it is provably identical to what is pushed: clean tree, and the
+    # parent and every submodule at a commit origin already has.
+    if [[ -n "$(git status --porcelain --ignore-submodules=none)" ]]; then
+        echo "error: uncommitted changes — commit and push first (./git_wrapper save)" >&2
+        exit 2
+    fi
+    git fetch --quiet origin main 2>/dev/null || echo "note: could not reach origin; trusting local remote refs" >&2
+    if [[ -n "$(git rev-list origin/main..HEAD 2>/dev/null)" ]]; then
+        echo "error: local commits not pushed — run ./git_wrapper push" >&2
+        exit 2
+    fi
+    if ! git submodule foreach --recursive --quiet '
+        [ -z "$(git status --porcelain)" ] || { echo "dirty submodule: $displaypath" >&2; exit 1; }
+        git branch -r --contains HEAD 2>/dev/null | grep -q . || { echo "unpushed submodule commit: $displaypath" >&2; exit 1; }'; then
+        echo "error: submodules not clean/pushed — run ./git_wrapper push" >&2
+        exit 2
+    fi
+    export MATRIX_LOCAL_SRC="$PWD"
+    # A half-finished GitHub clone from an earlier run is useless; start fresh.
+    rm -rf "$SRCDEST/matrix_player"
+
     echo
     echo "==> makepkg: four variants, each a full build (this takes a while)"
     # -f so a re-run overwrites; no -i, since installing one of four on the
