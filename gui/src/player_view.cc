@@ -1045,6 +1045,16 @@ void PlayerWindow::run() {
     // on screen actually needs to change. Timers and async completions wake
     // the wait normally and mark dirty from their own handlers.
     while (running_) {
+        // Exclusive keyboard: hold it from the first iteration, whatever is
+        // playing or open, so the compositor's own shortcuts (volume keys,
+        // $mod bindings) never answer before this window. All-or-nothing by
+        // the protocol's design; quitting is therefore in-app (Escape, Enter)
+        // and the compositor decides when it applies (it only holds while this
+        // window has keyboard focus). Idempotent, so cheap every iteration.
+        if (!shortcutsGrab_) {
+            shortcutsGrab_ = true;
+            host_->setShortcutsGrab(true);
+        }
         // renderer_ can be null on a platform whose surface comes and goes
         // (see onSurfaceLost) — while it is, there is nothing to draw and
         // nothing to stay awake for, so pump() blocks instead of spinning on
@@ -6852,6 +6862,11 @@ void PlayerWindow::applyAudioSettingsPanel() {
 
     AudioBackend sel = asBackendOptions_.empty() ? AudioBackend::Usb : asBackendOptions_[asBackendSelIdx_];
     audioBackend_ = sel;
+#ifdef MATRIX_HAVE_XBOOM
+    // The control link belongs to one Bluetooth output; any apply drops it and
+    // the next volume key reopens it for whatever is chosen now.
+    speakerVol_.close();
+#endif
 
 #if defined(MATRIX_HAVE_BLUETOOTH) && !defined(_WIN32)
     // Leaving Bluetooth hands the adapter back to PipeWire. Done here rather
@@ -6860,6 +6875,7 @@ void PlayerWindow::applyAudioSettingsPanel() {
     if (sel != AudioBackend::Bluetooth) {
         std::string err;
         if (!btclaim::release(err)) audioNotice_ = err;
+        btClaimAsked_ = btClaimAcked_ = false;   // returning to Bluetooth asks again
     }
 #endif
 
@@ -6936,10 +6952,8 @@ void PlayerWindow::applyAudioSettingsPanel() {
         // The listener has read the warning and pressed Apply: this is the
         // moment PipeWire is restarted. A failure is reported and the output
         // is still built, so its own error says what else is wrong.
-        {
-            std::string err;
-            if (!btclaim::claim(err)) audioNotice_ = err;
-        }
+        btClaimAcked_ = true;   // Apply IS the consent; onPlay need not ask again
+        ensureBtClaim();
         output_ = std::make_unique<BtOutput>(btDevicePath_);
         if (path.empty())
             audioNotice_ = "No Bluetooth device chosen — pick a pair of headphones "
@@ -8311,6 +8325,35 @@ void PlayerWindow::onPlay(StartCause cause) {
         btSettleUntilMs_ = 0;
     }
 
+#if defined(MATRIX_HAVE_BLUETOOTH) && !defined(_WIN32)
+    // ── First play on Bluetooth: say what is about to happen, once ──────────
+    //
+    // BlueZ hands the transport to PipeWire unless WirePlumber is told not to
+    // register its A2DP source, which means a drop-in and a restart (btclaim).
+    // That used to happen only from Apply in Audio Settings, so a saved
+    // Bluetooth output failed on the first play of EVERY session until the
+    // listener re-applied it by hand. The restart itself must not be silent,
+    // so the consent moves here: the first play explains it, the next press of
+    // play is the OK, and after that the session never asks again. Nothing is
+    // asked when the claim is already held, or when there is no server to
+    // restart.
+    if (audioBackend_ == AudioBackend::Bluetooth && !btclaim::held() &&
+        btclaim::serverRunning() && !btClaimAcked_) {
+        if (!btClaimAsked_) {
+            btClaimAsked_ = true;
+            audioNotice_ = "Bluetooth output pauses the audio server (PipeWire) for 1-2 s; "
+                           "other apps lose sound and Bluetooth until you leave this output. "
+                           "Press play again to continue.";
+            printf("[Bluetooth] first play: asking before claiming the adapter\n");
+            fflush(stdout);
+            invalidate();
+            return;
+        }
+        btClaimAcked_ = true;
+        if (!ensureBtClaim()) { invalidate(); return; }
+    }
+#endif
+
     Track t;
     {
         std::lock_guard<std::mutex> lk(albumsMu_);
@@ -9488,6 +9531,7 @@ void PlayerWindow::onAppEvent(int id, intptr_t p1, intptr_t p2) {
     case AppEvent::RequestNext: onNext(); break;
     case AppEvent::RequestPrev: onPrev(); break;
     case AppEvent::BtRouteChanged: onBtRouteChanged(); break;
+    case AppEvent::SpeakerVolumeChanged: invalidate(); break;
     }
 }
 
@@ -10631,23 +10675,11 @@ void PlayerWindow::drawSignalChain(Canvas& canvas, const LayoutRect& area) {
     const float valueW = std::max(metrics_.space(60.0f),
                                   c.w - pad - labelW - pad);
 
-    // Rebuild the wrap cache when the width changes or when any string that
-    // can vary has. See the members' comment for why this is a signature and
-    // not a dirty flag.
-    std::string sig = chain_.valid ? "1" : "0";
-    sig += '\x1f'; sig += chain_.eqProfile;
-    sig += '\x1f'; sig += chain_.deviceName;
-    sig += '\x1f'; sig += chain_.wire;
-    sig += '\x1f'; sig += chain_.btDevice;
-    sig += '\x1f'; sig += chain_.btDetail;
-    sig += '\x1f'; sig += chain_.backend;
-    sig += '\x1f'; sig += chain_.codec;
-    sig += '\x1f'; sig += btNotice_;
-    sig += '\x1f'; sig += bpDetail_;
-    if (scWrapW_ != valueW || scWrapSig_ != sig) {
+    // The cache is flushed only when the width changes; every slot checks its
+    // own text (see wrap_cache.hh), so no row has to be registered anywhere.
+    if (scWrapW_ != valueW) {
         scWrapped_.clear();
-        scWrapW_   = valueW;
-        scWrapSig_ = sig;
+        scWrapW_ = valueW;
     }
     size_t wrapIdx = 0;
     // Wrapped lines for the next value, built once and then reused. The rows
@@ -10656,12 +10688,11 @@ void PlayerWindow::drawSignalChain(Canvas& canvas, const LayoutRect& area) {
     // have changed.
     auto linesFor = [&](const std::string& str, float size,
                         FontStyle style) -> const std::vector<std::string>& {
-        if (wrapIdx >= scWrapped_.size()) {
-            scWrapped_.emplace_back();
-            wrapText(canvas, str, valueW, size, style, scWrapped_.back());
-            if (scWrapped_.back().empty()) scWrapped_.back().push_back(str);
-        }
-        return scWrapped_[wrapIdx++];
+        return wrapSlot(scWrapped_, wrapIdx++, str, size, (int)style,
+                        [&](WrapEntry& e) {
+                            wrapText(canvas, str, valueW, size, style, e.lines);
+                            if (e.lines.empty()) e.lines.push_back(str);
+                        });
     };
 
     auto section = [&](const char* title) {
@@ -10863,6 +10894,24 @@ void PlayerWindow::drawSignalChain(Canvas& canvas, const LayoutRect& area) {
                 // included. The colour is the point — nothing else on this page
                 // is allowed to imply that a re-encode is free.
                 row("Codec", s.btDetail, CLR_WARNING);
+#ifdef MATRIX_HAVE_XBOOM
+                {
+                    // Always one of three honest answers once a link has been
+                    // asked for; an absent row would read as "not an LG speaker".
+                    if (speakerVol_.isOpen()) {
+                        SpeakerVolume::Status sv = speakerVol_.status();
+                        if (!sv.error.empty())
+                            row("Speaker volume", sv.error, CLR_WARNING);
+                        else if (sv.ready)
+                            row("Speaker volume",
+                                std::to_string(sv.level) + " / " + std::to_string(sv.max) +
+                                " (speaker's own control; the stream is unchanged)",
+                                CLR_TEXT_PRIMARY);
+                        else
+                            row("Speaker volume", "connecting\xE2\x80\xA6", CLR_TEXT_DIM);
+                    }
+                }
+#endif
                 note("Re-encoded by the Bluetooth stack after everything above.",
                      CLR_TEXT_DIM);
             }
@@ -11594,6 +11643,25 @@ bool PlayerWindow::moveSuggestSel(int step) {
 void PlayerWindow::onKeyDownPortable(int keyCode) {
     if (onPanelKeyDown(keyCode)) return;
 
+    // The quit question is answered by Enter (yes) or Escape (stay); anything
+    // else withdraws it, so a prompt left on screen cannot arm a later Enter.
+    if (quitPromptActive()) {
+        quitPrompt_ = false;
+        if (keyCode == key::Enter) {
+            audioNotice_.clear();
+            printf("[Quit] confirmed\n"); fflush(stdout);
+            shutdown();          // idempotent; the host's own call becomes a no-op
+            running_ = false;
+            return;
+        }
+        audioNotice_.clear();
+        invalidate();
+        if (keyCode == key::Escape) return;   // Escape = stay, and is consumed
+    } else {
+        quitPrompt_ = false;
+    }
+    if (!searchFocused_ && onSpeakerVolumeKey(keyCode)) return;
+
     // The suggestion strip is horizontal, so Left/Right are its real axis —
     // but Up/Down are aliased to it, because a completion box is a completion
     // box and nobody should have to notice which way this one happens to be
@@ -11633,12 +11701,92 @@ void PlayerWindow::onKeyDownPortable(int keyCode) {
             invalidate();
             return;
         }
-        goBack();
+        if (!goBack() && !searchFocused_) {
+            // Nothing left to step out of: this is the home level. A lone
+            // Escape here is more often a slip than a decision, so ask.
+            quitPrompt_ = true;
+            audioNotice_ = "Quit Matrix Player? Press Enter to quit, Escape to stay.";
+            invalidate();
+        }
         return;
     }
 }
 
+#ifdef MATRIX_HAVE_BLUETOOTH
+bool PlayerWindow::ensureBtClaim() {
+#ifndef _WIN32
+    std::string err;
+    if (btclaim::claim(err)) return true;
+    audioNotice_ = err;
+    return false;
+#else
+    return true;
+#endif
+}
+#endif
+
+bool PlayerWindow::speakerControlEligible() const {
+#ifdef MATRIX_HAVE_XBOOM
+    if (audioBackend_ != AudioBackend::Bluetooth || !output_) return false;
+    // A pre-filter, not the authority: the RFCOMM probe is. It only keeps the
+    // keys (and the keyboard grab) away from every pair of ordinary headphones.
+    std::string name = output_->deviceName();
+    for (char& c : name) c = (char)std::toupper((unsigned char)c);
+    return name.rfind("LG", 0) == 0 || name.find("XBOOM") != std::string::npos;
+#else
+    return false;
+#endif
+}
+
+bool PlayerWindow::onSpeakerVolumeKey(int keyCode) {
+#ifdef MATRIX_HAVE_XBOOM
+    int delta = 0;
+    if (keyCode == key::VolumeUp   || keyCode == key::Up)   delta = +1;
+    if (keyCode == key::VolumeDown || keyCode == key::Down) delta = -1;
+    if (delta == 0 || !speakerControlEligible()) return false;
+
+    std::string mac = speakervol::macFromBluezPath(btDevicePath_);
+    if (mac.empty()) return false;
+    if (!speakerVol_.isOpen() || speakerVol_.mac() != mac) {
+        // Raised from the link's reader thread: postAppEvent is the one
+        // thread-safe door into the UI thread, and the app is render-on-demand,
+        // so without it nothing would repaint on the speaker's own echo or on
+        // its own buttons.
+        speakerVol_.setOnChange([this] {
+            host_->postAppEvent((int)AppEvent::SpeakerVolumeChanged);
+        });
+        speakerVol_.open(mac);
+    }
+    speakerVol_.step(delta);
+    SpeakerVolume::Status st = speakerVol_.status();
+    if (!st.error.empty())      audioNotice_ = st.error;
+    else if (st.connecting)     audioNotice_ = "Connecting to the speaker's volume control\xE2\x80\xA6";
+    else if (st.ready)          audioNotice_ = "Speaker volume " + std::to_string(st.level) +
+                                               " / " + std::to_string(st.max);
+    invalidate();
+    return true;
+#else
+    (void)keyCode;
+    return false;
+#endif
+}
+
 void PlayerWindow::shutdown() {
+    // Reached from the host's close path AND from a confirmed Escape; the
+    // second arrival must find nothing left to do.
+    if (shutDown_) return;
+    shutDown_ = true;
+    // Hand the compositor its keys back before anything slow runs below.
+    if (shortcutsGrab_) { shortcutsGrab_ = false; host_->setShortcutsGrab(false); }
+    // Every step is timed and logged: a close that hangs must name the step.
+    auto t0 = std::chrono::steady_clock::now();
+    auto lap = [&](const char* what) {
+        auto t1 = std::chrono::steady_clock::now();
+        printf("[Shutdown] %s took %lld ms\n", what,
+               (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+        fflush(stdout);
+        t0 = t1;
+    };
     // Banked before onStop() so the log says the app closed rather than that
     // the listener pressed stop — closing mid-track is not a verdict on the
     // music, and the queries treat the two differently. Doing it here rather
@@ -11649,8 +11797,10 @@ void PlayerWindow::shutdown() {
     // no-op) — it must run while albums_/seekPosMs_ are still valid, which is
     // why it stays first.
     onStop();
+    lap("stop playback");
     watcher_.unwatchAll();
     if (scanThread_.joinable()) scanThread_.join();
+    lap("scan thread");
     // The EQ parse writes into eqProfiles_, which is a member: it must not
     // still be running when this object is destroyed, whether or not anything
     // ever read from it.
@@ -11659,6 +11809,7 @@ void PlayerWindow::shutdown() {
     // never touches the Renderer, but a decode completing after this point
     // would notify a dying window.
     stopArtDecodeThread();
+    lap("workers");
     // Same rule as applyAudioSettingsPanel(): close the backend by name rather
     // than leaving it to ~PlayerWindow, so teardown order is stated here.
     if (output_) {
@@ -11666,6 +11817,11 @@ void PlayerWindow::shutdown() {
         output_->close();
     }
     output_.reset();
+    lap("audio output");
+#ifdef MATRIX_HAVE_XBOOM
+    speakerVol_.close();
+    lap("speaker link");
+#endif
     usbDriver_.close();
 #ifdef MATRIX_HAVE_BLUETOOTH
     {
@@ -11675,6 +11831,7 @@ void PlayerWindow::shutdown() {
         std::string err;
         if (!btclaim::release(err)) printf("[Bluetooth] release failed: %s\n", err.c_str());
     }
+    lap("bluetooth release");
 #endif
 
     // Texture caches must be torn down before the Renderer that owns their

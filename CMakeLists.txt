@@ -247,6 +247,16 @@ add_subdirectory(framework/archive_engine/core archive_engine_build)
 # ae_alsa/ae_jack automatically when ALSA headers / jack2 pkg-config are found.
 add_subdirectory(framework/audio_engine)
 
+# ---------- xboom (LG XBOOM speaker control link, framework/, firstparty) ----------
+# The speaker's OWN volume over its RFCOMM/SPP channel — never the A2DP stream.
+# Linux only (BlueZ RFCOMM); the library skips its platform target with a
+# warning when the BlueZ headers are missing, and gui/ keys off the TARGET.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(XBOOM_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+    set(XBOOM_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    add_subdirectory(framework/xboom/ccxxVersion xboom_build)
+endif()
+
 # ---------- vk_canvas (Vulkan 2D canvas engine, framework/, firstparty submodule) ----------
 add_subdirectory(framework/vk_canvas/core vk_canvas_build)
 

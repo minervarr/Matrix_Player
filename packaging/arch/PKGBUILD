@@ -33,7 +33,7 @@ pkgname=('matrix-player-universal'
          'matrix-player-v3'
          'matrix-player-v4'
          'matrix-player-zen4')
-pkgver=0.1.0.r146.g9fe2ee7
+pkgver=0.1.0.r218.gb348030
 pkgrel=1
 arch=('x86_64')
 url='https://github.com/minervarr/Matrix_Player'

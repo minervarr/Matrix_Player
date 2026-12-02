@@ -143,6 +143,14 @@ else()
         list(APPEND MATRIX_LINUX_AUDIO_LIBS ae_bluetooth)
     endif()
 
+    # The speaker's own volume (framework/xboom). Independent of the A2DP
+    # backend: it is a second link, used only when the Bluetooth output is
+    # active and its device is an XBOOM speaker.
+    if(TARGET xboom_platform_linux)
+        list(APPEND MATRIX_LINUX_AUDIO_SOURCES src/os/speaker_volume.cc)
+        list(APPEND MATRIX_LINUX_AUDIO_LIBS xboom_platform_linux)
+    endif()
+
     add_executable(matrix_player
         ${MATRIX_PLAYER_PORTABLE_SOURCES}
         ${MATRIX_LINUX_AUDIO_SOURCES}
@@ -156,6 +164,9 @@ else()
     endif()
     if(TARGET ae_bluetooth)
         target_compile_definitions(matrix_player PRIVATE MATRIX_HAVE_BLUETOOTH)
+    endif()
+    if(TARGET xboom_platform_linux)
+        target_compile_definitions(matrix_player PRIVATE MATRIX_HAVE_XBOOM)
     endif()
 
     target_include_directories(matrix_player PRIVATE
@@ -346,6 +357,21 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_include_directories(scroll_test PRIVATE src ${CMAKE_SOURCE_DIR}/framework/vk_canvas/app_shell)
     if(NOT MSVC)
         target_compile_options(scroll_test PRIVATE -Wall)
+    endif()
+
+    # wrap_cache_test — the Signal chain wrap cache's reuse rule (header-only).
+    add_executable(wrap_cache_test src/wrap_cache_test.cc)
+    target_include_directories(wrap_cache_test PRIVATE src)
+    if(NOT MSVC)
+        target_compile_options(wrap_cache_test PRIVATE -Wall)
+    endif()
+
+    # speaker_volume_test — the pure half of os/speaker_volume.hh (BlueZ path ->
+    # MAC, level clamp). Links nothing: the header is header-only on purpose.
+    add_executable(speaker_volume_test src/speaker_volume_test.cc)
+    target_include_directories(speaker_volume_test PRIVATE src)
+    if(NOT MSVC)
+        target_compile_options(speaker_volume_test PRIVATE -Wall)
     endif()
 
     # album_stage_test — the album page's one group (sleeve, track list,

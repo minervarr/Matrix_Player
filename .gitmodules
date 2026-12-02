@@ -16,3 +16,6 @@
 [submodule "assets/fonts"]
 	path = assets/fonts
 	url = https://github.com/minervarr/fonts
+[submodule "framework/xboom"]
+	path = framework/xboom
+	url = https://github.com/minervarr/reapj_lgSpeaker.git

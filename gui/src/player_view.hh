@@ -44,10 +44,14 @@
 #ifdef MATRIX_HAVE_BLUETOOTH
 #include "os/bt_output.hh"
 #endif
+#ifdef MATRIX_HAVE_XBOOM
+#include "os/speaker_volume.hh"
+#endif
 #endif
 #include "core/eq_profiles.h"
 #include "core/eq_manager.h"
 #include "color.hh"
+#include "wrap_cache.hh"
 #include "layout_rect.hh"
 #include "host.hh"
 #include "hotkey_ids.hh"
@@ -123,7 +127,13 @@ enum class AppEvent { TrackChange, ScanDone, ArtDecoded, RequestPlay,
                       // are read from bt_codec on the app thread, because a
                       // MAC does not fit in an intptr_t and the answer may have
                       // moved on by the time this is drained anyway.
-                      BtRouteChanged };
+                      BtRouteChanged,
+                      // The speaker's own volume level changed — our write
+                      // echoed, or someone used its buttons. Raised from the
+                      // control link's reader thread; the app is render-on-
+                      // demand, so without it the Signal chain page keeps
+                      // showing the last frame drawn.
+                      SpeakerVolumeChanged };
 
 // The single repeating timer this app asks for: playback position updates.
 enum class TimerId { SeekUpdate };
@@ -370,6 +380,7 @@ private:
     CursorShape lastCursor_ = CursorShape::Arrow;
     int         lastMouseX_ = 0, lastMouseY_ = 0;
     bool        keepAwake_  = false;   // mirrors the art window, see run()
+    bool        shortcutsGrab_ = false; // mirrors speakerControlEligible(), see run()
 
     void beginTrackStats(const Track& t, StartCause cause);
     void flushTrackStats(EndCause cause);
@@ -564,6 +575,14 @@ private:
     void onPanelClick(int x, int y);
     void onPanelWheel(int x, int y, int delta);
     bool onPanelKeyDown(int keyCode);   // true = consumed (a panel is open)
+    // Volume keys (and Up/Down, which compositors do not swallow) steer the
+    // SPEAKER's own volume when the Bluetooth output is an XBOOM speaker.
+    // True = consumed. Never touches the A2DP stream.
+    bool onSpeakerVolumeKey(int keyCode);
+    // The ONE predicate for "the speaker's own volume is ours to steer": a
+    // Bluetooth output whose device is an LG/XBOOM speaker. Both the key
+    // handler and the keyboard grab read it, so they cannot drift.
+    bool speakerControlEligible() const;
     void onPanelChar(uint32_t codepoint);
     void drawActivePanel(Canvas& canvas, const LayoutRect& area);
 
@@ -1233,17 +1252,15 @@ private:
     //
     // drawSignalChain runs on every frame; wrapText is O(n^2) with an
     // allocation per codepoint, so wrapping there unconditionally would put
-    // that cost on every repaint. Keyed on the wrap WIDTH and on a signature of
-    // the strings that can actually change, so it rebuilds when the window
-    // resizes or the track changes and is a vector lookup the rest of the time.
-    //
-    // The signature rather than a dirty flag on purpose: the rows come from
-    // chain_, btNotice_ and bpDetail_, which are written from half a dozen
-    // places, and a flag that one of them forgets to set is a cache that
-    // silently draws the previous track's text.
+    // that cost on every repaint. Each slot remembers the exact text, size and
+    // style it was wrapped from and is reused only when asked for the same
+    // (wrap_cache.hh), so the steady state is one string compare per row.
+    // Deliberately NOT keyed on a signature of "the strings that can change":
+    // that needed every new dynamic row to add itself, and one that did not
+    // (the speaker's volume) froze at its first value. Only the wrap WIDTH
+    // flushes the whole cache.
     float                                 scWrapW_ = -1.0f;
-    std::string                           scWrapSig_;
-    std::vector<std::vector<std::string>> scWrapped_;
+    std::vector<WrapEntry>                scWrapped_;
     void closeOverlay();
     void drawArtOverlay(Canvas& canvas, const LayoutRect& area);
     void releaseOverlayArtTexture();
@@ -1849,6 +1866,20 @@ private:
     // this is the handle the OUTPUT opens by, and the two are kept apart
     // because one of them exists on Android too.
     std::string      btDevicePath_;
+    // First-play consent for the PipeWire claim (see onPlay()). Session-only:
+    // asked = the warning is on screen, acked = the listener pressed play again.
+    bool             btClaimAsked_ = false;
+    bool             btClaimAcked_ = false;
+    // claim() + its notice, shared by Apply and the first play so the two
+    // cannot drift. False = failed, with the sentence already on screen.
+    bool ensureBtClaim();
+#endif
+#ifdef MATRIX_HAVE_XBOOM
+    // The speaker's own control link (framework/xboom), opened on the first
+    // volume key — not at output selection, so merely choosing a speaker never
+    // takes its single control channel from the phone app. Closed by NAME
+    // wherever output_ is closed. UI thread only (its worker is internal).
+    SpeakerVolume    speakerVol_;
 #endif
 #endif
 
@@ -1947,6 +1978,12 @@ private:
     std::vector<ImageDraw>                frameImages_;
     std::vector<ImageDraw>                frameImagesFg_;
     bool                                  running_ = true;
+    // Quit confirmation (Esc at the home level). Lives only while audioNotice_
+    // still shows its sentence; quitPromptActive() checks both so a cleared
+    // notice can never leave an armed Enter behind.
+    bool                                  quitPrompt_ = false;
+    bool                                  shutDown_   = false;   // shutdown() ran
+    bool quitPromptActive() const { return quitPrompt_ && !audioNotice_.empty(); }
     uint32_t                              pendingFrames_ = 0;
 
     // UI text font (Latin Modern Sans, FreeType-decomposed curves through the
