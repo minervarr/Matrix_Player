@@ -77,6 +77,17 @@ bool BtOutput::configure(int rate, int channels, int bitDepth, bool strictBitper
         return false;
     }
     fmt_ = sink_.activeFormat();
+
+    // The transport is acquired HERE, not in start(). onPlay() starts the
+    // decoder before it calls start(), this output has no ring to absorb what
+    // the decoder produces in between, and a decoder runs far faster than real
+    // time: every sample written while Acquire() was still in flight was
+    // refused, so a manually started track began ~10 s into the song.
+    // start() stays a no-op after this (BluetoothSink::start is idempotent).
+    if (!sink_.start()) {
+        lastError_ = sink_.lastError();
+        return false;
+    }
     return true;
 }
 
@@ -88,6 +99,11 @@ bool BtOutput::start() {
     return true;
 }
 
+// NOT dithered here, on purpose. In Reference EQ the pipeline has already made
+// the one and only rounding to the 16-bit grid (onPlay() states deviceMaxBits
+// as 16 for this backend), so the low 16 bits arriving here are zero and the
+// shift below is exact. Dithering again would quantise twice and add noise.
+//
 // Left-justified int32 down to the S16 the encoder takes. A plain shift, and
 // the signal-chain readout reports it as a truncation for exactly that reason —
 // the same treatment ALSA's S16_LE branch and AAudio's >> 16 already get. Not

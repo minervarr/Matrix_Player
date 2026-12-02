@@ -64,24 +64,34 @@ hi-res USB DAC (exclusive, 32-bit, no resample) and on Bluetooth headphones
 
 ---
 
-## TPDF dither
+## Word-length reduction (`ae::Requantizer`)
 
-When bit depth is reduced (e.g. 32-bit processing → 16-bit Bluetooth output),
-Triangular Probability Density Function dither is applied before quantization.
-TPDF adds ±1 LSB of shaped random noise that eliminates quantization distortion and
-replaces it with low-level uncorrelated noise — inaudible in practice, and far
-preferable to harmonic distortion artifacts from straight truncation.
+Everything upstream is 64-bit double, 1.0 = full scale. When the output is
+narrower than 32 bits, `ae::Requantizer` (`core/dsp/requantize.h`) is the ONE
+place the signal meets a finite grid:
 
-At 32-bit output no dither is applied at all: the quantization error already sits
-below any DAC's noise floor, so dither would only spend headroom. This is a
-separate loop in `ae::TpdfQuantizer::process()`, not an amplitude of zero — the
-old single-loop form still ran the full noise generator per sample and then
-scaled it by zero, which measured as an identical per-sample cost at 16, 24 and
-32 bits.
+- **Grid:** rounds to the output's own N-bit grid (step 2^(N-1), round-half-even,
+  clamped to the grid ends) and returns it left-justified in an int32, so the
+  adapters' shifts / sub-slot packing remove only zero bits. Unity gain: a
+  left-justified N-bit source maps back to itself.
+- **16-bit:** TPDF dither of +-1 LSB peak plus first-order error feedback
+  (noise moves away from the ear's most sensitive region). Feedback is clamped
+  so a clipped sample cannot start a runaway.
+- **24-bit:** correct rounding, no dither (error ~-146 dBFS, below any DAC).
+- **32-bit:** bypass.
+- **Nothing to reduce:** rates match, EQ off, source no deeper than the output ->
+  samples go out untouched. Dithering would add noise to a bit-exact stream.
+- **State:** the dither sequence and per-channel feedback belong to one stream.
+  `PlayerWindow::requant_` is reset at each track start; a generator restarted
+  per buffer repeats its noise (heard as a tone).
 
-The generator's state lives in the `TpdfQuantizer` instance and must persist
-across callbacks. A generator restarted per buffer repeats the same noise every
-buffer, which is audible as a correlated tone rather than a flat noise floor.
+History: this replaced `ae::TpdfQuantizer` / `NoiseShapedQuantizer` (`dither.h`),
+which scaled by `kIntNNMax * 2^(32-NN)` and so rounded to the INT32 grid. Their
+dither was ~1 int32 step (inert), the low bits stayed nonzero, and the adapter's
+shift was the real, undithered truncation. They are no longer used by the app and
+are kept only until their frozen oracle sections in `dsp_null_test` are retired.
+`tests/requantize_test.cpp` asserts properties (on-grid, error bound, no bias,
+sub-LSB linearity, channel independence, reproducibility), not a frozen copy.
 
 ---
 
@@ -93,7 +103,7 @@ buffer, which is audible as a correlated tone rather than a flat noise floor.
 | EQ → double (no snap) | `eq_processor.h` — `processToDouble()` |
 | EqManager resample-aware path | `core/src/eq_manager.cpp` — `processToDouble()` |
 | soxr resampler setup + callback | `gui/src/player_view.cc` — Ref EQ branch in `onPlay()` |
-| TPDF dither + quantize | `framework/audio_engine/core/include/core/dsp/dither.h` — `ae::TpdfQuantizer` |
+| Word-length reduction | `framework/audio_engine/core/include/core/dsp/requantize.h` — `ae::Requantizer` (tests: `tests/requantize_test.cpp`) |
 | Exact inline rounding (`llround`/`lrint` replacements) | `core/dsp/round.h` — `ae::roundHalfAway`, `ae::roundHalfEven` |
 | Bit-exactness gate for all of the above | `framework/audio_engine/tests/dsp_null_test.cpp` |
 | WASAPI rate probing | `gui/src/wasapi_output.cc` — `probeRates()`, `getMaxBitDepth()` |

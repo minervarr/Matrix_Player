@@ -17,6 +17,7 @@
 #include "core/decoder.h"
 #include "core/db.h"
 #include "core/streamer_db.h"
+#include "core/dsp/requantize.h"
 #include "art_view.hh"
 #include "audio_output.h"
 #include "ui_orientation.hh"
@@ -1718,6 +1719,11 @@ private:
     // and the reconnect all arrive as the same BtRouteChanged event, so none of
     // them identifies itself as the end of the renegotiation. A window that
     // expires on its own cannot get stuck.
+    // Reference EQ's one word-length reduction (see player_view.cc, top). A
+    // member, not a file-static: its dither sequence and per-channel feedback
+    // belong to ONE stream and are reset when a track starts.
+    ae::Requantizer requant_;
+
     int64_t btSettleUntilMs_ = 0;
     static constexpr int64_t kBtSettleMs = 4000;
 
@@ -1788,7 +1794,7 @@ private:
     // and the page has to name it; saying "one rounded snap, no dither" there
     // reads as "nothing was lost", which is the exact overclaim this readout
     // exists to prevent.
-    enum class Quant { None, Tpdf, NoiseShaped, Truncated };
+    enum class Quant { None, Tpdf, NoiseShaped, Truncated, Rounded };
     struct SignalChain {
         bool valid = false;          // false until a track actually starts
         // SOURCE — what the DECODER opened, plus what the SCAN had recorded.

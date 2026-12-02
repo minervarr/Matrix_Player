@@ -25,7 +25,7 @@
 #include <fstream>
 
 #include <soxr.h>
-#include "core/dsp/dither.h"   // ae::TpdfQuantizer — Reference EQ output stage
+#include "core/dsp/requantize.h"   // ae::Requantizer — Reference EQ output stage
 #include "core/facets.h"       // facets::albumYear — Album carries no year field
 #include "grid_layout.hh"  // the grid's shape and its row-snapped scroll
 #include "theme_layout.hh"
@@ -40,25 +40,12 @@ static int pickOutputRate(int inRate, const std::vector<int>& supported) {
     return supported.empty() ? 48000 : supported.back();
 }
 
-// TPDF dither + the single final quantize now live in the engine
-// (framework/audio_engine/core/include/core/dsp/dither.h) so that the engine's
-// dsp_null_test can assert their output against a frozen reference. The state
-// is file-static here for the same reason it always was: the dither sequence
-// must continue across callbacks, not restart every buffer.
-static ae::TpdfQuantizer s_quantizer;
-
-// First-order noise-shaped dither, used only for 16-bit output (see below) —
-// the depth where the dither/quantization step is largest relative to the
-// signal and shaping's noise-floor benefit is actually audible. 24/32-bit
-// keep using the flat TpdfQuantizer above, unchanged: 32-bit skips dither
-// entirely (error already below any DAC's noise floor) and 24-bit's error is
-// small enough that shaping isn't worth its own state/oracle for this app.
-static ae::NoiseShapedQuantizer s_shapedQuantizer;
-
-static void ditherAndQuantize(const double* in, int32_t* out, int n, int bits, int channels) {
-    if (bits == 16) s_shapedQuantizer.process(in, out, n, bits, channels);
-    else            s_quantizer.process(in, out, n, bits);
-}
+// The Reference EQ's one word-length reduction is ae::Requantizer
+// (framework/audio_engine/core/include/core/dsp/requantize.h), owned by
+// PlayerWindow as requant_ so its dither sequence and per-channel feedback
+// continue across callbacks and are reset at every track start. It replaced
+// TpdfQuantizer/NoiseShapedQuantizer here, which scaled to the int32 grid and
+// so never rounded to the device's 16/24-bit grid at all.
 
 #ifdef _WIN32
 // Only used for wasapiDeviceId_ (WASAPI device IDs are wchar_t at the OS
@@ -5582,47 +5569,43 @@ void PlayerWindow::onPrev() {
         onSeek(0);   // rebases playedFrames_ to the current track's start
         return;      // same track restarted — not a track change, nothing to bank
     }
-    // Past this point every path changes track, so the outgoing one is banked
-    // once here rather than at each of the two exits below.
-    flushTrackStats(EndCause::Prev);
-
+    // Where "previous" lands is resolved BEFORE anything is banked: at the head
+    // of a queue or of a section there is nowhere to go, the track keeps
+    // playing, and banking it first used to discard that listen from the log.
     // A playlist walks its own entries backwards, ignoring album boundaries
-    // entirely — the previous entry may live in another album, or in the same
-    // one two tracks up. At the head it stops, mirroring onNext at the tail.
-    bool onQueue = false;
+    // entirely; otherwise the previous track, or the LAST track of the previous
+    // album of this section — the mirror of onNext(). Resolved under the lock,
+    // then released: onPlay() takes it too.
+    int wantedAlbum, wantedTrack;
+    int wantedQueuePos = -1;       // >= 0 only on the playlist path
     {
         std::lock_guard<std::mutex> lk(albumsMu_);
         if (queueActiveLocked()) {
-            onQueue = true;
             if (queuePos_ <= 0) return;
             const int prev = queuePos_ - 1;
-            const int a = queue_[prev].album, t = queue_[prev].track;
-            if (a < 0 || a >= (int)albums_.size() ||
-                t < 0 || t >= (int)albums_[a].tracks.size()) return;
-            queuePos_     = prev;
-            currentAlbum_ = a;
-            currentTrack_ = t;
+            wantedAlbum = queue_[prev].album;
+            wantedTrack = queue_[prev].track;
+            if (wantedAlbum < 0 || wantedAlbum >= (int)albums_.size() ||
+                wantedTrack < 0 || wantedTrack >= (int)albums_[wantedAlbum].tracks.size()) return;
+            wantedQueuePos = prev;
+        } else if (currentTrack_ > 0) {
+            wantedAlbum = currentAlbum_;
+            wantedTrack = currentTrack_ - 1;
+        } else {
+            wantedAlbum = prevAlbumInSection(currentAlbum_);
+            if (wantedAlbum < 0) return;   // start of the section
+            wantedTrack = (int)albums_[wantedAlbum].tracks.size() - 1;
         }
     }
-    if (onQueue) { onPlay(); return; }
 
-    if (currentTrack_ > 0) {
-        currentTrack_--;
-        onPlay();
-        return;
-    }
-    // At an album's first track, step back into the previous album of this
-    // section, landing on its LAST track — the mirror of onNext(). Same
-    // lock-then-release shape, for the same reason.
-    int prevAlbum, prevTrack;
-    {
+    // Every path from here changes track, so the outgoing one is banked once.
+    flushTrackStats(EndCause::Prev);
+    if (wantedQueuePos >= 0) {
         std::lock_guard<std::mutex> lk(albumsMu_);
-        prevAlbum = prevAlbumInSection(currentAlbum_);
-        if (prevAlbum < 0) return;   // start of the section
-        prevTrack = (int)albums_[prevAlbum].tracks.size() - 1;
+        queuePos_ = wantedQueuePos;
     }
-    currentAlbum_ = prevAlbum;
-    currentTrack_ = prevTrack;
+    currentAlbum_ = wantedAlbum;
+    currentTrack_ = wantedTrack;
     onPlay();
 }
 
@@ -8236,6 +8219,17 @@ void PlayerWindow::clearEqProfile() {
 }
 
 void PlayerWindow::onPlay(StartCause cause) {
+    // How long the UI thread was held. A track change that blocks here is what
+    // makes queued clicks replay as a double skip, so it is measured, not
+    // assumed — a slow Bluetooth/USB re-open shows up in the log.
+    struct PlayTimer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~PlayTimer() {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            if (ms >= 100) { printf("[onPlay] UI thread held %lld ms\n", (long long)ms); fflush(stdout); }
+        }
+    } playTimer;
     // The main Settings session stopped playback on the way in and keeps it
     // stopped: Space, a media key and the gapless handoff all come through
     // here. Refusing before the clears below leaves a notice that was already
@@ -8426,10 +8420,19 @@ void PlayerWindow::onPlay(StartCause cause) {
         if (isBitperfect) {
             printf("[Bitperfect][ERROR] DAC does not support native sample rate %d Hz, aborting\n", fileSr);
             fflush(stdout);
-            audioNotice_ = "DAC does not support native sample rate " + std::to_string(fileSr) +
-                                  " Hz — Bitperfect playback aborted.";
+            // The backend's own words first: Bluetooth refuses bit-perfect
+            // outright (SBC is lossy), and blaming the sample rate for that
+            // sent the listener hunting for a rate problem that does not exist.
+            const std::string why = output_ ? output_->lastError() : std::string();
+            if (!why.empty()) {
+                audioNotice_ = why;
+                bpDetail_    = why;
+            } else {
+                audioNotice_ = "DAC does not support native sample rate " + std::to_string(fileSr) +
+                                      " Hz — Bitperfect playback aborted.";
+                bpDetail_ = "Device cannot run " + std::to_string(fileSr) + " Hz natively";
+            }
             bpState_  = BpState::Degraded;
-            bpDetail_ = "Device cannot run " + std::to_string(fileSr) + " Hz natively";
             invalidate();
         } else {
             // Say WHICH backend and WHY. The old message named neither, and on
@@ -8463,6 +8466,26 @@ void PlayerWindow::onPlay(StartCause cause) {
     else if (audioBackend_ == AudioBackend::Wasapi && !isBitperfect) {
         auto* wasapi = static_cast<WasapiOutput*>(output_.get());
         deviceMaxBits = wasapi->getMaxBitDepth(outSr, active_->channels());
+        if (deviceMaxBits <= 0) deviceMaxBits = 32;
+    }
+#endif
+#ifdef MATRIX_HAVE_ALSA
+    else if (audioBackend_ == AudioBackend::Alsa) {
+        // What the card actually took (S32_LE / S24_3LE / S16_LE). Left at the
+        // default 32, a card that fell back to S16 was fed int32 and narrowed
+        // by the adapter's shift with no dither, while the readout said
+        // nothing was lost.
+        deviceMaxBits = output_->getConfiguredBits();
+        if (deviceMaxBits <= 0) deviceMaxBits = 32;
+    }
+#endif
+#ifdef MATRIX_HAVE_BLUETOOTH
+    else if (audioBackend_ == AudioBackend::Bluetooth) {
+        // SBC's input is S16 and BtOutput says so (getConfiguredBits() == 16).
+        // Stating it makes the quantiser run once, at the right grid, and the
+        // signal-chain page name it. (Over a lossy link the gain is inaudible;
+        // the point is that the path now does what it says.)
+        deviceMaxBits = output_->getConfiguredBits();
         if (deviceMaxBits <= 0) deviceMaxBits = 32;
     }
 #endif
@@ -8679,20 +8702,16 @@ void PlayerWindow::onPlay(StartCause cause) {
     // Not a label chosen here: soxr_quality_spec(SOXR_VHQ, 0) is what gets
     // created below, and this says exactly that and nothing more.
     chain_.rsQuality = needsResample ? "soxr VHQ (28-bit, ~140 dB SNR)" : nullptr;
-    // ditherAndQuantize() picks noise shaping at 16 bits and flat TPDF above,
-    // and dither.h bypasses both at >= 32. Mirrored, not re-decided — if that
-    // rule ever moves, this is a second place that has to move with it.
-    if (!needsResample) {
-        // Fast path: the EQ snaps once to int32 and writes. No dither stage
-        // runs here — but the OUTPUT ADAPTER still narrows int32 to whatever
-        // the device takes, with a plain shift and no dither. Below 32 bits
-        // that is a truncation, and it has to be said.
-        chain_.quant = (capturedBits > 0 && capturedBits < 32) ? Quant::Truncated
-                                                              : Quant::None;
-    }
-    else if (capturedBits >= 32)    chain_.quant = Quant::None;
+    // ae::Requantizer's policy, mirrored, not re-decided: bypass at >= 32 bits,
+    // plain correct rounding at 24, TPDF + first-order shaping at 16. On the
+    // rates-match path nothing runs at all when the EQ is off and the source is
+    // no deeper than the output (the samples are already on the grid). If that
+    // policy ever moves, this is the second place that has to move with it.
+    const bool reduceNeeded = needsResample || eqManager_.isActive() ||
+                              active_->bitsPerSample() > capturedBits;
+    if (capturedBits >= 32 || capturedBits <= 0 || !reduceNeeded) chain_.quant = Quant::None;
     else if (capturedBits == 16)    chain_.quant = Quant::NoiseShaped;
-    else                            chain_.quant = Quant::Tpdf;
+    else                            chain_.quant = Quant::Rounded;
     chain_.quantFromBits = 32;              // the EQ's own working grid
     chain_.quantToBits   = capturedBits;
     chain_.eqActive      = eqManager_.isActive();
@@ -8717,6 +8736,11 @@ void PlayerWindow::onPlay(StartCause cause) {
     const size_t rsFrames = (size_t)std::ceil(kMaxInFrames * rsRatio) + 64;  // +64 slack
     auto rsBuf = std::make_shared<std::vector<double>>(needsResample ? rsFrames * srcCh : 0);
 
+    // The rates-match, narrower-than-32 path needs a double scratch too (the
+    // resample path owns rsBuf otherwise).
+    const int bitsIn = active_->bitsPerSample();
+    const bool narrowFast = !needsResample && capturedBits < 32;
+    auto rsBufFast = std::make_shared<std::vector<double>>(narrowFast ? kMaxInFrames * srcCh : 0);
     size_t outBufSz = needsResample ? rsFrames * srcCh : kMaxInFrames * srcCh;
     auto outBuf = std::make_shared<std::vector<int32_t>>(outBufSz);
 
@@ -8736,14 +8760,33 @@ void PlayerWindow::onPlay(StartCause cause) {
         fflush(stdout);
     }
 
-    callbackI32 = [this, outPtr, eqBuf, rsBuf, outBuf, resamplerPtr,
-                   capturedBits, srcCh, needsResample, kMaxInFrames, rsFrames]
+    callbackI32 = [this, outPtr, eqBuf, rsBuf, rsBufFast, outBuf, resamplerPtr,
+                   capturedBits, srcCh, needsResample, bitsIn, kMaxInFrames, rsFrames]
                   (const int32_t* d, int n) {
         if (d == nullptr || n == 0 || srcCh <= 0) return;
 
         if (!needsResample) {
-            // Fast path: rates match — EQ in double, single snap to int32.
-            eqManager_.processInPlaceInt32(const_cast<int32_t*>(d), n);
+            if (capturedBits >= 32) {
+                // Fast path: rates match, a 32-bit output — EQ in double,
+                // single snap to int32. Unchanged, and pinned by dsp_null_test.
+                eqManager_.processInPlaceInt32(const_cast<int32_t*>(d), n);
+            } else if (!eqManager_.isActive() && bitsIn <= capturedBits) {
+                // Nothing to do to the signal and nothing to drop: the samples
+                // are already on the output's grid, so they go out untouched.
+                // Dithering here would ADD noise to a bit-exact stream.
+            } else {
+                // The output is narrower than the EQ's grid: stay in double and
+                // round to the output's own grid exactly once.
+                const int maxSamples = (int)(kMaxInFrames * (size_t)srcCh);
+                for (int pos = 0; pos < n; pos += maxSamples) {
+                    const int cnt = std::min(n - pos, maxSamples);
+                    eqManager_.processToDouble(d + pos, rsBufFast->data(), cnt);
+                    requant_.process(rsBufFast->data(), outBuf->data(), cnt, capturedBits, srcCh);
+                    outPtr->writeInt32Blocking(outBuf->data(), cnt);
+                }
+                playedFrames_.fetch_add(n / srcCh, std::memory_order_relaxed);
+                return;
+            }
             outPtr->writeInt32Blocking(d, n);
             playedFrames_.fetch_add(n / srcCh, std::memory_order_relaxed);
             return;
@@ -8772,7 +8815,7 @@ void PlayerWindow::onPlay(StartCause cause) {
                 if (odone > 0) {
                     const int resampN = (int)(odone * srcCh);
                     // 3. TPDF dither + quantize once to the device's max bit depth
-                    ditherAndQuantize(rsBuf->data(), outBuf->data(), resampN, capturedBits, srcCh);
+                    requant_.process(rsBuf->data(), outBuf->data(), resampN, capturedBits, srcCh);
                     outPtr->writeInt32Blocking(outBuf->data(), resampN);
                     playedFrames_.fetch_add(odone, std::memory_order_relaxed);
                 }
@@ -8789,6 +8832,11 @@ void PlayerWindow::onPlay(StartCause cause) {
         gaplessSignal_ = true;
         gaplessCv_.notify_one();
     });
+
+    // A new stream starts from a clean dither sequence and zero error feedback:
+    // one track's shaped-noise state must not leak into the next. Before the
+    // decoder starts, so the callback thread cannot be using it.
+    requant_.reset();
 
     // Both Bit-Perfect and Reference EQ decode via the lossless int32 path.
     active_->startAsyncInt32(callbackI32);
@@ -10711,12 +10759,19 @@ void PlayerWindow::drawSignalChain(Canvas& canvas, const LayoutRect& area) {
             switch (s.quant) {
             case Quant::NoiseShaped:
                 row("Quantization", std::to_string(s.quantFromBits) + " \xE2\x86\x92 " +
-                        std::to_string(s.quantToBits) + "-bit  \xC2\xB7  TPDF dither, noise-shaped",
+                        std::to_string(s.quantToBits) + "-bit  \xC2\xB7  rounded to the " +
+                        std::to_string(s.quantToBits) + "-bit grid, TPDF dither, noise-shaped",
                     CLR_TEXT_PRIMARY);
                 break;
             case Quant::Tpdf:
                 row("Quantization", std::to_string(s.quantFromBits) + " \xE2\x86\x92 " +
                         std::to_string(s.quantToBits) + "-bit  \xC2\xB7  flat TPDF dither",
+                    CLR_TEXT_PRIMARY);
+                break;
+            case Quant::Rounded:
+                row("Quantization", std::to_string(s.quantFromBits) + " \xE2\x86\x92 " +
+                        std::to_string(s.quantToBits) + "-bit  \xC2\xB7  rounded to the " +
+                        std::to_string(s.quantToBits) + "-bit grid, no dither needed",
                     CLR_TEXT_PRIMARY);
                 break;
             case Quant::Truncated:
@@ -10727,7 +10782,9 @@ void PlayerWindow::drawSignalChain(Canvas& canvas, const LayoutRect& area) {
                      "plain shift.", CLR_WARNING);
                 break;
             case Quant::None:
-                row("Quantization", "one rounded snap to 32-bit, no dither needed",
+                row("Quantization", s.quantToBits > 0 && s.quantToBits < 32
+                        ? "none \xE2\x80\x94 samples already on the output's grid, passed untouched"
+                        : "one rounded snap to 32-bit, no dither needed",
                     CLR_TEXT_DIM);
                 break;
             }

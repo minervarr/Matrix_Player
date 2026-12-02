@@ -1043,6 +1043,19 @@ Five things here are load-bearing:
    reported in words — the device list marks the row *in use by another app*,
    and `lastError()` names PipeWire — rather than discovered as silence.
    Releasing it is `pactl set-card-profile bluez_card.XX_XX_… off`.
+   The reverse also bites: BlueZ publishes a remote's SBC endpoints only after
+   the A2DP profile has connected, and PipeWire is normally what connects it.
+   Disable the card in WirePlumber and the speaker is connected but has no
+   endpoints, so it used to vanish from the list. `listSinks` therefore keeps a
+   connected device whose UUIDs include Audio Sink (`offersSink`), and
+   `BluetoothSink::open()` registers our endpoint, calls `ConnectProfile`
+   itself and waits for the SBC endpoint to appear. `ConnectProfile` goes out on
+   its OWN short-lived bus connection: BlueZ answers it only after calling
+   `SelectConfiguration` back on our endpoint, and sending it on the pumped
+   connection under `busMu_` deadlocked until BlueZ timed out (25 s).
+   PipeWire must also not register A2DP *source* endpoints, or BlueZ gives it
+   the stream first: drop `a2dp_source` from `bluez5.roles` (drop-in
+   `matrix-player-bt-release.conf`, documented and reversible).
 2. **`Acquire()` must go out on the connection that registered the endpoint.**
    BlueZ authorises the transport by the registrant's unique name. That is why
    `bluez_endpoint.cpp` pumps the bus with `poll()` under a mutex instead of the
@@ -1053,11 +1066,28 @@ Five things here are load-bearing:
    current configuration already matches — otherwise every track boundary in an
    album at one rate would drop the stream.
 4. **The pacing is ours and it lives on the decode thread.** An A2DP socket has
-   no clock, so `write()` sleeps to stay `kBufferAheadMs` (120 ms) ahead and no
+   no clock, so `write()` sleeps to stay `kBufferAheadMs` (400 ms) ahead and no
    further — the same trade `AlsaSink`'s blocking `snd_pcm_writei` makes, and
    the reason there is no writer thread and no second ring to get wrong on
-   `flush()`. 120 ms is also the whole worst case for a Stop, which is why it is
-   not 500.
+   `flush()`. 120 ms was tried first and was too thin: a stall longer than the
+   cushion was heard as a brief stop every ~30 s. Cushion-empty events log as
+   `underrun #N`; a gap with no such line is the radio, not this buffer.
+   **How to prove a gap** (do this before guessing): `bt_stream_probe <MAC>
+   --seconds 120 --verify` streams a known tone with no decoder/UI and prints
+   per-second worst-case telemetry (caller gap, sleep lateness, send time,
+   socket queue, cushion); `scripts/linux/bt-capture.sh` records the HCI trace
+   and RSSI on the same clock. `--stall 600@15` proves the instrument. It found
+   the real cause of the ~30 s dropouts: RTP timestamps/pacing used a
+   truncated frame duration (127 samples per SBC frame instead of 128), so
+   audio was sent 0.78% fast and the speaker's buffer overflowed. Samples per
+   frame is now `codeSize()/(2*channels)`; `--verify` asserts zero timestamp
+   errors.
+   **Start order matters:** `onPlay()` starts the decoder BEFORE
+   `output_->start()`, and `BtOutput` has no ring, so anything written before
+   the transport is acquired is refused. A decoder runs far faster than real
+   time, so a manually started track began ~10 s in. `BtOutput::configure()`
+   therefore acquires the transport itself (`start()` is then a no-op), and
+   `BluetoothSink::write()` logs once if it is ever called before `start()`.
 5. **This is the one output that cannot be bit-perfect, and it says so three
    times.** `strictBitperfect` is refused outright, `getConfiguredBits()`
    answers 16 (SBC's input is S16), and `wireFormat()` names the codec and the
