@@ -12,6 +12,9 @@
 #include "img_decode.hh"
 #include "text_util.hh"
 #include "utf8.hh"
+#ifdef MATRIX_HAVE_BLUETOOTH
+#include "os/bt_claim.hh"   // claim/release the adapter from PipeWire
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
@@ -691,6 +694,12 @@ bool PlayerWindow::create(std::unique_ptr<Host> injectedHost) {
     // by, and it is derived from the MAC anyway (/org/bluez/hciN/dev_XX_...),
     // so nothing is lost by storing the one the backend actually uses.
     btDevicePath_ = db_.loadSetting("bt_device_path");
+    // A claim left behind by a crash, with Bluetooth no longer the saved
+    // output, would keep every other app off Bluetooth for no reason.
+    if (audioBackend_ != AudioBackend::Bluetooth) {
+        std::string err;
+        if (!btclaim::release(err)) printf("[Bluetooth] release failed: %s\n", err.c_str());
+    }
 #endif
 #endif
 
@@ -6518,8 +6527,17 @@ void PlayerWindow::drawAudioSettings(Canvas& canvas, const LayoutRect& area) {
         // The one thing this backend is not, stated where it is chosen rather
         // than left to the signal chain to reveal after a track has started.
         caption("SBC is a lossy encode - this route can never be bit-perfect.", CLR_WARNING);
-        caption("Release the device in your sound server first; only one app can stream to it.",
-                CLR_TEXT_DIM);
+        // Said BEFORE Apply, because Apply is what restarts the sound server.
+        // Once the claim is held the warning is a fact, not a question.
+        if (btclaim::held()) {
+            caption("Bluetooth is claimed from PipeWire. Other apps cannot use Bluetooth "
+                    "output or its microphone until you close Matrix Player or apply another output.",
+                    CLR_TEXT_DIM);
+        } else {
+            caption("Apply restarts the audio server (PipeWire) for 1-2 s. Other apps cannot "
+                    "use Bluetooth output or its microphone until you close Matrix Player or apply another output.",
+                    CLR_WARNING);
+        }
         y += metrics_.space(SP_MD);
     }
 #endif
@@ -6835,6 +6853,16 @@ void PlayerWindow::applyAudioSettingsPanel() {
     AudioBackend sel = asBackendOptions_.empty() ? AudioBackend::Usb : asBackendOptions_[asBackendSelIdx_];
     audioBackend_ = sel;
 
+#if defined(MATRIX_HAVE_BLUETOOTH) && !defined(_WIN32)
+    // Leaving Bluetooth hands the adapter back to PipeWire. Done here rather
+    // than at the next launch so other apps get it back NOW. A no-op unless the
+    // claim is held, so the common backends never pay for a restart.
+    if (sel != AudioBackend::Bluetooth) {
+        std::string err;
+        if (!btclaim::release(err)) audioNotice_ = err;
+    }
+#endif
+
     if (sel == AudioBackend::Usb) {
         db_.saveSetting("audio_backend", "usb");
         if (asUsbSel_ >= 0 && asUsbSel_ < (int)asUsbDevices_.size()) {
@@ -6905,6 +6933,13 @@ void PlayerWindow::applyAudioSettingsPanel() {
             path = asBtDevices_[asBtSel_].path;
         db_.saveSetting("bt_device_path", path);
         btDevicePath_ = path;
+        // The listener has read the warning and pressed Apply: this is the
+        // moment PipeWire is restarted. A failure is reported and the output
+        // is still built, so its own error says what else is wrong.
+        {
+            std::string err;
+            if (!btclaim::claim(err)) audioNotice_ = err;
+        }
         output_ = std::make_unique<BtOutput>(btDevicePath_);
         if (path.empty())
             audioNotice_ = "No Bluetooth device chosen — pick a pair of headphones "
@@ -11632,6 +11667,15 @@ void PlayerWindow::shutdown() {
     }
     output_.reset();
     usbDriver_.close();
+#ifdef MATRIX_HAVE_BLUETOOTH
+    {
+        // Give Bluetooth back to the sound server so the speaker is usable by
+        // other apps once this one is gone. After the backend is closed, so
+        // nothing is streaming when PipeWire restarts.
+        std::string err;
+        if (!btclaim::release(err)) printf("[Bluetooth] release failed: %s\n", err.c_str());
+    }
+#endif
 
     // Texture caches must be torn down before the Renderer that owns their
     // VkImages/descriptor sets.

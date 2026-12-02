@@ -2,6 +2,28 @@
 
 Guidance for Claude Code (claude.ai/code) working in this repository.
 
+## Goal of the app
+
+**Play each track the most audiophile way the available hardware can.** That is
+the single purpose every other decision here serves. Concretely:
+
+- Take the most direct path to the DAC the hardware allows (USB direct first,
+  then the least-processed secondary backend), and never let the OS mixer,
+  resampler or volume stage touch the samples when a better path exists.
+- Where the path is sample-exact, say so; where it is not, say that too and
+  name the stage that alters it. The app never overclaims: if a mode cannot be
+  bit-perfect it refuses (strict bit-perfect) or labels itself honestly
+  (`ALTERED`, the signal-chain page) rather than quietly degrading.
+- Degrade gracefully to the best the hardware offers: the ceiling differs per
+  device (a USB DAC, ALSA/JACK/WASAPI, a phone over AAudio or Bluetooth), but
+  the aim is always "as good as this hardware can do", never a lowest common
+  denominator.
+- Audio-path changes are gated by `dsp_null_test`; speed comes from removing
+  overhead, never from touching the signal.
+
+The library, GUI and analytics exist to serve listening; they must never trade
+away signal integrity for convenience.
+
 ## What this project is
 
 Matrix Player — a native C++17 music player that drives a USB DAC **directly**
@@ -1042,7 +1064,10 @@ Five things here are load-bearing:
    moment they connect, and then this backend cannot have them. That is
    reported in words — the device list marks the row *in use by another app*,
    and `lastError()` names PipeWire — rather than discovered as silence.
-   Releasing it is `pactl set-card-profile bluez_card.XX_XX_… off`.
+   Releasing ONE card (`pactl set-card-profile bluez_card.XX_XX_… off`) does
+   NOT work: measured 3 of 3 failures on PipeWire 1.6.12 / BlueZ 5.88, the
+   transport stays configured with PipeWire's endpoint, which is registered
+   adapter-wide.
    The reverse also bites: BlueZ publishes a remote's SBC endpoints only after
    the A2DP profile has connected, and PipeWire is normally what connects it.
    Disable the card in WirePlumber and the speaker is connected but has no
@@ -1054,8 +1079,23 @@ Five things here are load-bearing:
    `SelectConfiguration` back on our endpoint, and sending it on the pumped
    connection under `busMu_` deadlocked until BlueZ timed out (25 s).
    PipeWire must also not register A2DP *source* endpoints, or BlueZ gives it
-   the stream first: drop `a2dp_source` from `bluez5.roles` (drop-in
-   `matrix-player-bt-release.conf`, documented and reversible).
+   the stream first, so the app drops `a2dp_source` from `bluez5.roles` itself.
+   `hfp_ag` must STAY in the roles (measured: without it this speaker's
+   host-initiated connect fails 3/3 with `br-connection-create-socket`); instead
+   a `monitor.bluez.rules` entry disables every `bluez_card.*`, so Handsfree
+   cannot be switched to (that tears A2DP down), at the cost of no Bluetooth
+   microphone for other apps while held. An older file of ours is rewritten by
+   `claim()`:
+   `gui/src/os/bt_claim.{hh,cc}` writes the WirePlumber drop-in
+   `matrix-player-bt-release.conf` (first line `# managed by Matrix Player`, which
+   IS the state: `btclaim::held()` reads it) and restarts WirePlumber. **Claim**
+   runs only on Apply with Bluetooth chosen, after the panel's warning (a 1-2 s
+   audio-server restart; other apps lose Bluetooth output). **Release** runs when
+   another output is applied, on `shutdown()`, and at startup if a crash left the
+   file behind with Bluetooth no longer the saved output. Never at launch for a
+   Bluetooth user. No `disable-lg-audio`-style card hiding is needed, and no
+   manual reconnect: `BluetoothSink::negotiate()` re-asks BlueZ on open.
+   `bt_claim_test` covers the pure half (path, contents, marker).
 2. **`Acquire()` must go out on the connection that registered the endpoint.**
    BlueZ authorises the transport by the registrant's unique name. That is why
    `bluez_endpoint.cpp` pumps the bus with `poll()` under a mutex instead of the

@@ -139,7 +139,7 @@ else()
     # the AutoEQ key — is in MATRIX_BT_CODEC_SOURCE with the portable half,
     # because the capture tool needs that one and never needs an output.
     if(TARGET ae_bluetooth)
-        list(APPEND MATRIX_LINUX_AUDIO_SOURCES src/os/bt_output.cc)
+        list(APPEND MATRIX_LINUX_AUDIO_SOURCES src/os/bt_output.cc src/os/bt_claim.cc)
         list(APPEND MATRIX_LINUX_AUDIO_LIBS ae_bluetooth)
     endif()
 
@@ -391,6 +391,14 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_include_directories(theme_test PRIVATE src ${CMAKE_SOURCE_DIR}/framework/vk_canvas/app_shell)
     if(NOT MSVC)
         target_compile_options(theme_test PRIVATE -Wall)
+    endif()
+
+    # bt_claim_test: the pure half of os/bt_claim (drop-in path/contents/marker).
+    # Linux-only, like the module; it never touches the machine.
+    if(NOT WIN32)
+        add_executable(bt_claim_test src/bt_claim_test.cc src/os/bt_claim.cc)
+        target_include_directories(bt_claim_test PRIVATE src)
+        target_compile_options(bt_claim_test PRIVATE -Wall)
     endif()
 
     add_executable(ui_text_test src/ui_text_test.cc)
