@@ -199,7 +199,14 @@ if [[ "$PACKAGES" -eq 1 ]]; then
     fi
     if ! git submodule foreach --recursive --quiet '
         [ -z "$(git status --porcelain)" ] || { echo "dirty submodule: $displaypath" >&2; exit 1; }
-        git branch -r --contains HEAD 2>/dev/null | grep -q . || { echo "unpushed submodule commit: $displaypath" >&2; exit 1; }'; then
+        # Shallow clones track one ref and go stale, so a pinned upstream commit
+        # can look unpushed. Refresh once before declaring it so.
+        git branch -r --contains HEAD 2>/dev/null | grep -q . || {
+            git fetch --quiet --depth=500 origin HEAD 2>/dev/null || git fetch --quiet origin 2>/dev/null
+            git branch -r --contains HEAD 2>/dev/null | grep -q . ||
+                git merge-base --is-ancestor HEAD FETCH_HEAD 2>/dev/null ||
+                { echo "unpushed submodule commit: $displaypath" >&2; exit 1; }
+        }'; then
         echo "error: submodules not clean/pushed — run ./git_wrapper push" >&2
         exit 2
     fi
